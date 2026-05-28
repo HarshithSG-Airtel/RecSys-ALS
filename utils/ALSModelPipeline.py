@@ -23,8 +23,8 @@ class ALSModelPipeline:
         
         # State variables for our model and predictions
         self.als_model = None
-        self.als_raw_50 = None     # Used for Coverage
-        self.als_novel_15 = None   # Used for Recall/Precision and Inference
+        self.als_raw_recs = None     # Used for Coverage
+        self.als_novel = None   # Used for Recall/Precision and Inference
 
     # def _generate_novel_recommendations(self, raw_recs_df, k_novel):
     #     """Filters watched items from the raw 50 recs to return the top 'k_novel' items."""
@@ -46,17 +46,25 @@ class ALSModelPipeline:
 
     def _generate_novel_recommendations(self, raw_recs_df, k_novel, apply_popularity_penalty=True):
         """
-        Filters watched items and applies a post-processing popularity penalty 
-        to surface niche items while retaining semantic (language/genre) relevance.
+        Filters watched items, applies a post-processing popularity penalty, 
+        and applies a Semantic Re-ranker based on historical genre overlap.
         """
-        print(f"Filtering raw recommendations down to {k_novel} novel items per user...")
+        print(f"Filtering raw recs, applying Popularity Penalty, and Genre Re-ranking to top {k_novel}...")
         
-        # 1. Get watched items to filter out
-        watched_items_df = self.data_prep.indexed_train.groupBy("userIndex").agg(
-            F.collect_set("itemIndex").alias("watched_items")
+        # 1. Build User Profiles (Watched Items + Historical Genres)
+        hist_df = self.data_prep.indexed_train.join(self.data_prep.item_lookup, "itemIndex", "inner") \
+            .join(self.data_prep.metadata_df, "item_id", "inner")
+            
+        user_profiles = hist_df.select(
+            "userIndex",
+            F.col("itemIndex").alias("hist_itemIndex"),
+            F.explode_outer("Genres").alias("genre")
+        ).groupBy("userIndex").agg(
+            F.collect_set("hist_itemIndex").alias("watched_items"),
+            F.collect_set(F.trim("genre")).alias("hist_genres")
         )
 
-        # 2. Explode the raw recommendations array to access individual ratings
+        # 2. Explode the raw recommendations array
         exploded_recs = raw_recs_df.select(
             "userIndex", 
             F.explode("recommendations").alias("rec")
@@ -66,50 +74,58 @@ class ALSModelPipeline:
             F.col("rec.rating").alias("als_rating")
         )
 
-        # 3. Filter out items the user has already watched
-        novel_exploded = exploded_recs.join(watched_items_df, "userIndex", "left") \
+        # 3. Filter out watched items and attach user profiles
+        novel_exploded = exploded_recs.join(user_profiles, "userIndex", "left") \
             .filter(~F.expr("array_contains(coalesce(watched_items, array()), itemIndex)"))
 
-        # 4. Apply Post-Processing Popularity Penalty
+        # 4. Apply Post-Processing Popularity Penalty (Calculate Base Score)
         if apply_popularity_penalty and self.data_prep.item_popularity is not None:
-            print("Applying post-processing popularity penalty to ALS scores...")
-            
-            # Map item_id from popularity table to itemIndex
             popularity_idx = self.data_prep.item_popularity.join(
                 self.data_prep.item_lookup, on="item_id", how="inner"
             ).select("itemIndex", "user_count")
 
-            # Join with our novel predictions
             penalized_recs = novel_exploded.join(popularity_idx, on="itemIndex", how="left") \
-                .fillna({"user_count": 1.0}) # Fallback for items with no count
-
-            # PENALTY FORMULA: Decrease the score for highly popular items. 
-            # You can tune the + 10.0 or the log base to make the penalty harsher/softer.
-            penalized_recs = penalized_recs.withColumn(
-                "final_score", 
-                F.col("als_rating") / F.log10(F.col("user_count") + 10.0)
-            )
-            sort_column = "final_score"
+                .fillna({"user_count": 1.0}) \
+                .withColumn("base_score", F.col("als_rating") / F.log10(F.col("user_count") + 10.0))
         else:
-            penalized_recs = novel_exploded.withColumn("final_score", F.col("als_rating"))
-            sort_column = "final_score"
+            penalized_recs = novel_exploded.withColumn("base_score", F.col("als_rating"))
 
-        # 5. Re-rank based on the new penalized score and take top K
-        window_spec = Window.partitionBy("userIndex").orderBy(F.col(sort_column).desc())
+        # 5. SEMANTIC RE-RANKER (The Genre Boost)
+        print("Applying Semantic Genre Boost...")
         
-        top_k_exploded = penalized_recs.withColumn("rank", F.row_number().over(window_spec)) \
+        # Bring in the genres for the recommended items
+        item_genres_df = self.data_prep.item_lookup.join(self.data_prep.metadata_df, "item_id", "inner") \
+            .select("itemIndex", "Genres")
+            
+        reranked_recs = penalized_recs.join(item_genres_df, "itemIndex", "left") \
+            .withColumn("item_genres", F.coalesce(F.col("Genres"), F.array())) \
+            .withColumn(
+                "genre_overlap_count", 
+                F.size(F.array_intersect(F.col("item_genres"), F.col("hist_genres")))
+            ) \
+            .withColumn(
+                "final_score", 
+                F.col("base_score") * (1.0 + (0.15 * F.col("genre_overlap_count")))
+            )
+
+        # 6. Re-rank based on the boosted final_score and take top K
+        window_spec = Window.partitionBy("userIndex").orderBy(F.col("final_score").desc())
+        
+        top_k_exploded = reranked_recs.withColumn("rank", F.row_number().over(window_spec)) \
             .filter(F.col("rank") <= k_novel)
 
-        # 6. Re-aggregate back into the array format expected by the rest of the pipeline
+        # 7. Re-aggregate back into the array format, bringing the scores along!
         novel_recs_df = top_k_exploded.groupBy("userIndex").agg(
-            F.collect_list("itemIndex").alias("predicted_items")
+            F.collect_list("itemIndex").alias("predicted_items"),
+            F.collect_list(F.round("final_score", 4)).alias("genre_scores")
         )
         
         return novel_recs_df
 
     def train_ALS(self, als_params, print_metrics=True):
         train_data = self.data_prep.indexed_train
-        k_novel = als_params.get('k', 15)
+        k_novel = als_params.get('k_novel', 15)
+        k_raw_recs = als_params.get('k_raw_recs', 50) # Default to 50 if not specified
         
         print("Training ALS Model...")
         als = ALS(
@@ -127,12 +143,13 @@ class ALSModelPipeline:
 
         self.als_model = als.fit(train_data)
 
-        # 1. Generate 50 raw recs for Coverage
-        print("Generating 50 raw recommendations for all users...")
-        self.als_raw_50 = self.als_model.recommendForAllUsers(50).cache()
+        # 1. Generate k_raw_recs for Coverage
+        print(f"Generating {k_raw_recs} raw recommendations for all users...")
+        self.als_raw_recs = self.als_model.recommendForAllUsers(k_raw_recs)
 
-        # 2. Generate 15 novel recs for Recall/Precision
-        self.als_novel_15 = self._generate_novel_recommendations(self.als_raw_50, k_novel).cache()
+        # 2. Generate k_novel recs for Recall/Precision
+        print(f"Generating {k_novel} novel recommendations for all users...")
+        self.als_novel = self._generate_novel_recommendations(self.als_raw_recs, k_novel).cache()
 
         metrics = None
         if print_metrics:
@@ -150,10 +167,10 @@ class ALSModelPipeline:
         
         if self.als_model:
             self.als_model.write().overwrite().save(f"{base_path}/als_model")
-        if self.als_raw_50:
-            self.als_raw_50.write.mode("overwrite").parquet(f"{base_path}/als_raw_50")
-        if self.als_novel_15:
-            self.als_novel_15.write.mode("overwrite").parquet(f"{base_path}/als_novel_15")
+        if self.als_raw_recs:
+            self.als_raw_recs.write.mode("overwrite").parquet(f"{base_path}/als_raw_recs")
+        if self.als_novel:
+            self.als_novel.write.mode("overwrite").parquet(f"{base_path}/als_novel")
             
         print("Model checkpoint successfully saved!")
 
@@ -166,8 +183,8 @@ class ALSModelPipeline:
         
         try:
             self.als_model = ALSModel.load(f"{base_path}/als_model")
-            self.als_raw_50 = self.spark.read.parquet(f"{base_path}/als_raw_50").cache()
-            self.als_novel_15 = self.spark.read.parquet(f"{base_path}/als_novel_15").cache()
+            self.als_raw_recs = self.spark.read.parquet(f"{base_path}/als_raw_recs").cache()
+            self.als_novel = self.spark.read.parquet(f"{base_path}/als_novel").cache()
             print("Model checkpoint loaded successfully! Ready for inference.")
         except Exception as e:
             print(f"Critical Error loading model checkpoint: {e}")
@@ -175,7 +192,7 @@ class ALSModelPipeline:
 
     def evaluate_model(self, k_novel=15):
         """Evaluates Coverage using the raw 50 recs, and Recall using the novel 15 recs."""
-        if not self.als_raw_50 or not self.als_novel_15:
+        if not self.als_raw_recs or not self.als_novel:
             raise ValueError("Predictions missing. Please train or load the model first.")
 
         print("\n" + "="*50)
@@ -186,7 +203,7 @@ class ALSModelPipeline:
         # METRIC 1: COVERAGE (@50 raw recommendations)
         # ---------------------------------------------------------
         # Explode array of structs -> get the itemIndex
-        exploded_recs = self.als_raw_50.select(
+        exploded_recs = self.als_raw_recs.select(
             "userIndex", 
             F.explode("recommendations").alias("rec")
         ).select("userIndex", F.col("rec.itemIndex").alias("itemIndex"))
@@ -243,7 +260,7 @@ class ALSModelPipeline:
         # ---------------------------------------------------------
         # METRIC 2: RECALL / PRECISION (@15 novel recommendations)
         # ---------------------------------------------------------
-        joined_data = self.als_novel_15.join(valid_ground_truth, "userIndex").dropna()
+        joined_data = self.als_novel.join(valid_ground_truth, "userIndex").dropna()
         
         eval_df = joined_data \
             .withColumn("hits", F.size(F.array_intersect(F.col("predicted_items"), F.col("actual_items")))) \
@@ -277,7 +294,7 @@ class ALSModelPipeline:
         The ultimate SOTA diagnostic for model output behavior.
         Measures Popularity Amplification, Personalization Diversity, and Catalog Resurrection.
         """
-        if self.als_novel_15 is None:
+        if self.als_novel is None:
             print("Error: ALS novel predictions missing. Train or load model first.")
             return
 
@@ -286,13 +303,13 @@ class ALSModelPipeline:
         print("="*80)
 
         # 1. Explode recommendations to analyze them at the item level
-        exploded_recs = self.als_novel_15.select(
+        exploded_recs = self.als_novel.select(
             "userIndex", 
             F.explode("predicted_items").alias("itemIndex")
         ).cache()
 
         total_recs_given = exploded_recs.count()
-        users_evaluated = self.als_novel_15.count()
+        users_evaluated = self.als_novel.count()
 
         # 2. Count how many times each item was recommended
         rec_item_counts = exploded_recs.groupBy("itemIndex").agg(F.count("*").alias("times_recommended")).cache()
@@ -378,13 +395,14 @@ class ALSModelPipeline:
         return titles_df
 
     def get_recommendations_userId(self, userId, show_popularity=True):
-        if self.als_novel_15 is None:
+        if self.als_novel is None:
             raise ValueError("ALS novel predictions not available. Train or load checkpoint first.")
         
+        # 1. Fetch User History
         if self.data_prep.combined_train_df is not None and self.data_prep.metadata_df is not None:
             hist = self.data_prep.combined_train_df.filter(F.col("userId") == userId) \
                 .join(self.data_prep.metadata_df, on="item_id", how="left") \
-                .select("title", "item_id", "Genres", "original_language") # Added original_language
+                .select("title", "item_id", "Genres", "original_language")
                 
             print(f"\nWatch/Click History for userId {userId}:")
             if hist.count() > 0:
@@ -395,6 +413,7 @@ class ALSModelPipeline:
         else:
             print("\n[Warning: combined_train_df or metadata_df missing. Cannot fetch history.]")
         
+        # 2. Get User Index
         user_index_row = self.data_prep.user_lookup.filter(F.col("userId") == userId).select("userIndex").collect()
         
         if not user_index_row:
@@ -402,17 +421,32 @@ class ALSModelPipeline:
             return []
             
         target_index = user_index_row[0]["userIndex"]
-        recs = self.als_novel_15.filter(F.col("userIndex") == target_index).select("predicted_items").collect()
+        
+        # 3. Fetch Recommendations AND Scores
+        # Using your updated variable name: als_novel
+        recs = self.als_novel.filter(F.col("userIndex") == target_index)\
+            .select("predicted_items", "predicted_scores").collect()
+            
         item_popularity = self.data_prep.item_popularity.select("item_id", "popularity_score")
 
         if recs:
-            reco_df = self._get_titles_for_indices(recs[0]["predicted_items"])
+            items = recs[0]["predicted_items"]
+            scores = recs[0]["predicted_scores"]
+            
+            # 4. Zip the arrays together into a DataFrame. 
+            # Mapping the second column directly to "genre_scores" to match your select statement.
+            recs_data = list(zip(items, scores))
+            recs_df = self.spark.createDataFrame(recs_data, schema=["itemIndex", "genre_scores"])
+            
             print(f"\nTop Novel Recommendations for userId {userId}:")
             
-            # Added original_language to the select statement
-            reco_df = reco_df.join(item_popularity, on="item_id", how="left") \
-                .select("title", "Genres", "original_language", "popularity_score", "item_id") \
-                .orderBy(F.col("popularity_score").desc_nulls_last() if show_popularity else F.lit(0).desc())
+            # 5. Join everything together
+            reco_df = recs_df.join(self.data_prep.item_lookup, on="itemIndex", how="left") \
+                .join(self.data_prep.metadata_df, on="item_id", how="left") \
+                .join(item_popularity, on="item_id", how="left") \
+                .select("title", "Genres", "original_language", "popularity_score", "item_id", "genre_scores") \
+                .orderBy(F.col("genre_scores").desc()) # Sort by the re-ranker's score
+                
             reco_df.show(truncate=False) 
             return reco_df
         else:
@@ -443,3 +477,142 @@ class ALSModelPipeline:
         print("="*50)
 
         return self.get_recommendations_userId(random_userId)
+    
+    def run_advocate_qa_suite(self):
+        """
+        The automated Devil's Advocate Dashboard.
+        Validates Amnesia, Formatting, Semantic Diversity, and Whale Discrepancies.
+        """
+        if self.als_novel is None or self.data_prep.indexed_train is None:
+            print("Error: Required dataframes missing. Ensure model is trained and data_prep is loaded.")
+            return
+
+        print("\n" + "="*80)
+        print("MODEL QA REPORT CARD: ADVOCATE & DEVIL'S ADVOCATE")
+        print("="*80)
+
+        # ---------------------------------------------------------
+        # 1. FORMATTING & VALIDITY CHECK
+        # ---------------------------------------------------------
+        total_users = self.als_novel.count()
+        
+        validity_check = self.als_novel.withColumn("rec_count", F.size("predicted_items")) \
+            .filter(F.col("rec_count") != F.lit(15)).count()
+            
+        null_check = self.als_novel.filter(F.col("predicted_items").isNull()).count()
+
+        print("\n[1. FORMATTING & VALIDITY]")
+        print(f"  Total Users Predicted:  {total_users:,}")
+        print(f"  Rows with != 15 Recs:   {validity_check} (Target: 0)")
+        print(f"  Rows with Null Recs:    {null_check} (Target: 0)")
+        if validity_check == 0 and null_check == 0:
+            print("  Status: PASS")
+        else:
+            print("  Status: FAIL (Check array aggregation logic)")
+
+        # ---------------------------------------------------------
+        # 2. THE AMNESIA TEST (0% History Overlap)
+        # ---------------------------------------------------------
+        user_history = self.data_prep.indexed_train.groupBy("userIndex").agg(
+            F.collect_set("itemIndex").alias("watched_items")
+        )
+        
+        amnesia_df = self.als_novel.join(user_history, "userIndex", "inner") \
+            .withColumn("overlap", F.size(F.array_intersect("predicted_items", "watched_items")))
+            
+        failed_amnesia = amnesia_df.filter(F.col("overlap") > 0).count()
+        
+        print("\n[2. THE AMNESIA TEST]")
+        print(f"  Users w/ overlapping recs: {failed_amnesia} (Target: 0)")
+        if failed_amnesia == 0:
+            print("  Status: PASS (Novelty filter is working perfectly)")
+        else:
+            print("  Status: FAIL (Novelty filter is leaking watched items)")
+
+        # ---------------------------------------------------------
+        # 3. SEMANTIC ALIGNMENT (History vs. Recommendations)
+        # ---------------------------------------------------------
+        # 1. Get historical genres and languages (Exploding arrays into individual tags)
+        hist_meta = self.data_prep.indexed_train.join(self.data_prep.item_lookup, "itemIndex", "inner") \
+            .join(self.data_prep.metadata_df, "item_id", "inner") \
+            .select(
+                "userIndex", 
+                F.explode_outer("Genres").alias("genre"), 
+                F.col("original_language").cast("string").alias("lang")
+            )
+            
+        hist_agg = hist_meta.groupBy("userIndex").agg(
+            F.collect_set(F.trim("genre")).alias("hist_genres"),
+            F.collect_set(F.trim("lang")).alias("hist_langs")
+        )
+
+        # 2. Get recommended genres and languages (Exploding arrays into individual tags)
+        exploded_recs = self.als_novel.select("userIndex", F.explode("predicted_items").alias("itemIndex"))
+        rec_meta = exploded_recs.join(self.data_prep.item_lookup, "itemIndex", "inner") \
+            .join(self.data_prep.metadata_df, "item_id", "inner") \
+            .select(
+                "userIndex", 
+                F.explode_outer("Genres").alias("genre"), 
+                F.col("original_language").cast("string").alias("lang")
+            )
+            
+        rec_agg = rec_meta.groupBy("userIndex").agg(
+            F.collect_set(F.trim("genre")).alias("rec_genres"),
+            F.collect_set(F.trim("lang")).alias("rec_langs")
+        )
+
+        # 3. Calculate alignment (What % of recommended tags exist in the user's history?)
+        alignment_df = rec_agg.join(hist_agg, "userIndex", "inner") \
+            .withColumn(
+                "genre_overlap_pct", 
+                (F.size(F.array_intersect("rec_genres", "hist_genres")) / F.greatest(F.size("rec_genres"), F.lit(1))) * 100.0
+            ) \
+            .withColumn(
+                "lang_overlap_pct", 
+                (F.size(F.array_intersect("rec_langs", "hist_langs")) / F.greatest(F.size("rec_langs"), F.lit(1))) * 100.0
+            )
+
+        align_stats = alignment_df.select(
+            F.mean("genre_overlap_pct").alias("avg_genre_match"),
+            F.mean("lang_overlap_pct").alias("avg_lang_match")
+        ).collect()[0]
+
+        avg_genre_match = align_stats["avg_genre_match"] or 0.0
+        avg_lang_match = align_stats["avg_lang_match"] or 0.0
+
+        print("\n[3. SEMANTIC ALIGNMENT (History vs. Recs)]")
+        print(f"  Genre Match Rate:    {avg_genre_match:.1f}% of recommended genres align with user history")
+        print(f"  Language Match Rate: {avg_lang_match:.1f}% of recommended languages align with user history")
+        
+        # 4. The strict Echo Chamber judgment
+        if avg_genre_match < 30.0:
+            print("  Status: FAIL (Model is recommending completely irrelevant genres)")
+        elif avg_genre_match > 85.0:
+            print("  Status: WARNING (Severe Echo Chamber! Model refuses to show discovery content)")
+        else:
+            print("  Status: PASS (Healthy balance of personalization and discovery)")
+
+        # ---------------------------------------------------------
+        # 4. WHALE VS. NEWBIE DISCREPANCY
+        # ---------------------------------------------------------
+        # Calculate precision specifically for users with < 10 watches vs > 30 watches
+        eval_base = self.als_novel.join(self.data_prep.ground_data, "userIndex").join(user_history, "userIndex")
+        
+        eval_base = eval_base.withColumn("history_size", F.size("watched_items")) \
+            .withColumn("hits", F.size(F.array_intersect("predicted_items", "actual_items"))) \
+            .withColumn("precision", F.col("hits") / F.lit(15.0))
+            
+        newbie_eval = eval_base.filter(F.col("history_size") < 10).select(F.mean("precision")).collect()[0][0] or 0.0
+        whale_eval = eval_base.filter(F.col("history_size") >= 30).select(F.mean("precision")).collect()[0][0] or 0.0
+        
+        print("\n[4. WHALE VS. NEWBIE GAP]")
+        print(f"  Precision@15 for Newbies (<10 items): {newbie_eval:.4f}")
+        print(f"  Precision@15 for Whales (>=30 items): {whale_eval:.4f}")
+        
+        gap = abs(whale_eval - newbie_eval)
+        if gap < 0.05:
+            print("  Status: PASS (Model serves cold users and power users equally)")
+        else:
+            print("  Status: FAIL (Model collapses when given small user histories)")
+
+        print("\n" + "="*80 + "\n")

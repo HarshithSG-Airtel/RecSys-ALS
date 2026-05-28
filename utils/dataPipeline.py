@@ -297,86 +297,58 @@ class DataPreparation:
         print(f"Successfully added {len(normalized_data)} custom users to the training data.")
 
     def build_indices_and_ground_truth(self, penalize_popularity=True):
-        print("Filtering users, aggregating playtime, and building indexes...")
+        print("Filtering users, capping whales, applying signal floors, and building indexes...")
         train_data = self.combined_train_df
 
-        # 1. APPLY TIME DECAY (If enabled)
+        # ==========================================
+        # STEP 1: CAP THE WHALES (Max 40 items per user)
+        # ==========================================
+        print("Capping power-users to their 40 most recent/relevant interactions...")
+        # Order by decay factor if available, otherwise by raw confidence
+        order_col = F.col("recent_decay_factor").desc() if self.decay else F.col("confidence").desc()
+        whale_window = Window.partitionBy("userId").orderBy(order_col)
+        
+        train_data = train_data.withColumn("row_num", F.row_number().over(whale_window)) \
+            .filter(F.col("row_num") <= 40).drop("row_num")
+
+        # ==========================================
+        # STEP 3: APPLY TIME DECAY WITH SIGNAL FLOOR
+        # ==========================================
         if self.decay:
-            train_data = train_data.withColumn("confidence", F.col("confidence") * F.col("recent_decay_factor"))
-            print("Applied time decay to confidence scores.")
+            # We enforce a hard floor of 1.0 to rescue the "Decay Graveyard"
+            train_data = train_data.withColumn(
+                "confidence", 
+                F.greatest(F.col("confidence") * F.col("recent_decay_factor"), F.lit(1.0))
+            )
+            print("Applied time decay to confidence scores with a strict 1.0 signal floor.")
 
         # ==========================================
-        # NEW: POPULARITY PENALTY (INVERSE FREQUENCY)
+        # STEP 2: CALCULATE POPULARITY (BUT DO NOT PENALIZE TRAINING)
         # ==========================================
+        item_popularity = train_data.groupBy("item_id").agg(F.count("userId").alias("user_count"))
+        stats = item_popularity.select(F.max("user_count").alias("max_c"), F.min("user_count").alias("min_c")).collect()[0]
+        max_c, min_c = stats["max_c"] or 1, stats["min_c"] or 0
 
-        # 1. Count users per item
-        item_popularity = train_data.groupBy("item_id").agg(
-            F.count("userId").alias("user_count")
-        )
-
-        # 2. Find the bounds
-        stats = item_popularity.select(
-            F.max("user_count").alias("max_c"), 
-            F.min("user_count").alias("min_c")
-        ).collect()[0]
-
-        max_c = stats["max_c"]
-        min_c = stats["min_c"]
-
-        # 3. Calculate the 1-100 scale
-        # Formula: ((count - min) / (max - min)) * 99 + 1
         item_popularity = item_popularity.withColumn(
             "popularity_score", 
             ((F.col("user_count") - min_c) / (max_c - min_c)) * 99.0 + 1.0
-        )
+        ).withColumn("popularity_score", F.round(F.col("popularity_score")).cast("integer"))
 
-        # Optional: Round it to a whole number for cleaner reading
-        item_popularity = item_popularity.withColumn(
-            "popularity_score", 
-            F.round(F.col("popularity_score")).cast("integer")
-        )
-
-        # 4. Apply logarithmic penalty (Kept as a small fraction because it's used as a multiplier!)
+        # We keep the penalty calculation for inference, but we NO LONGER apply it to train_data
         item_popularity = item_popularity.withColumn(
             "popularity_penalty", 
             1.0 / F.log10(F.col("user_count") + 10.0)
         )
+        self.item_popularity = item_popularity.select("item_id", "user_count", "popularity_score", "popularity_penalty").cache()
 
-        self.item_popularity = item_popularity.select(
-            "item_id", "user_count", "popularity_score", "popularity_penalty"
-        )
-
-        if penalize_popularity:
-            print("Calculating item frequencies and applying popularity penalty...")
-            
-            # Broadcast the small item_popularity dataframe to avoid expensive shuffles
-            train_data = train_data.join(
-                F.broadcast(self.item_popularity), 
-                on="item_id", 
-                how="inner"
-            )
-            
-            # Scale the final confidence score using the small fraction penalty
-            train_data = train_data.withColumn(
-                "confidence", 
-                F.col("confidence") * F.col("popularity_penalty")
-            ).drop("user_count", "popularity_penalty", "popularity_score")
-            
-            print("Popularity penalty successfully applied to confidence scores.")
-
-        # 2. FILTER USERS BY ACTIVITY THRESHOLD
+        # FILTER USERS BY ACTIVITY THRESHOLD
         train_data = train_data.withColumn("distinct_content_count", F.count("item_id").over(Window.partitionBy("userId")))
-        user_content_counts = train_data.select("userId", "distinct_content_count").distinct()
-        
-        # (Optional) You had p95_threshold commented out; leaving it as you had it.
-        # p95_threshold = user_content_counts.stat.approxQuantile("distinct_content_count", [0.95], 0.001)[0]
         
         als_input_base = train_data.filter(
             (F.col("distinct_content_count") >= self.config["distinct_user_content_threshold"])
-            # & (F.col("distinct_content_count") <= p95_threshold)
         )
         
-        # 3. BUILD LOOKUPS (USER & ITEM INDICES)
+        # BUILD LOOKUPS (USER & ITEM INDICES)
         valid_users = als_input_base.select("userId").distinct()
         test_filtered = self.combined_test_df.join(valid_users, "userId")
         
@@ -385,23 +357,22 @@ class DataPreparation:
         distinct_items = als_input_base.select("item_id").distinct().rdd.zipWithIndex().toDF(["item_struct", "itemIndex"]) \
             .select(F.col("item_struct.*"), F.col("itemIndex").cast("int"))
         
-        # Write to disk
         distinct_users.write.mode("overwrite").parquet(f"{self.config['temp_path']}/user_lookup")
         distinct_items.write.mode("overwrite").parquet(f"{self.config['temp_path']}/item_lookup")
         
         self.user_lookup = self.spark.read.parquet(f"{self.config['temp_path']}/user_lookup")
         self.item_lookup = self.spark.read.parquet(f"{self.config['temp_path']}/item_lookup")
 
-        # 4. MAP INDICES BACK TO TRAINING AND TEST DATA
+        # MAP INDICES BACK TO TRAINING AND TEST DATA
         self.indexed_train = als_input_base.join(self.user_lookup, "userId").join(self.item_lookup, "item_id") \
             .select("userIndex", "itemIndex", "confidence").repartition(1000).cache()
             
         self.indexed_test = test_filtered.join(self.user_lookup, "userId").join(self.item_lookup, "item_id") \
             .select("userIndex", "itemIndex").cache()
             
-        # 5. GENERATE GROUND TRUTH FOR EVALUATION
         print("Generating Ground Truth...")
         self.ground_data = self.indexed_test.groupBy("userIndex").agg(F.collect_set("itemIndex").alias("actual_items")).cache()
+                
     def get_als_data(self):
         return self.indexed_train, self.ground_data
 

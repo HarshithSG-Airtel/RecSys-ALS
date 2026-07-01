@@ -425,13 +425,13 @@ class ALSModelPipeline:
         # 3. Fetch Recommendations AND Scores
         # Using your updated variable name: als_novel
         recs = self.als_novel.filter(F.col("userIndex") == target_index)\
-            .select("predicted_items", "predicted_scores").collect()
+            .select("predicted_items", "genre_scores").collect()
             
         item_popularity = self.data_prep.item_popularity.select("item_id", "popularity_score")
 
         if recs:
             items = recs[0]["predicted_items"]
-            scores = recs[0]["predicted_scores"]
+            scores = recs[0]["genre_scores"]
             
             # 4. Zip the arrays together into a DataFrame. 
             # Mapping the second column directly to "genre_scores" to match your select statement.

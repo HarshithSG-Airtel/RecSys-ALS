@@ -1,0 +1,139 @@
+digraph RecommendationEvaluator {
+    rankdir=TB;
+    node [shape=box, style=filled, fontname="Arial"];
+    edge [fontname="Arial", fontsize=10];
+
+    // Legend
+    subgraph cluster_legend {
+        label="Legend";
+        style=dashed;
+        L_init [label="Initialization", fillcolor="#e8f4f8"];
+        L_eval [label="Evaluation", fillcolor="#fff3cd"];
+        L_data [label="Key DataFrames", fillcolor="#d1ecf1"];
+        L_report [label="Reports", fillcolor="#f8d7da"];
+    }
+
+    Init [label="RecommendationEvaluator.__init__(spark, data_prep)", fillcolor="#e8f4f8"];
+
+    Init -> Eval [label="evaluate_model(raw_recs_df, novel_recs_df, k_novel)"];
+
+    Eval [label="evaluate_model(raw_recs_df, novel_recs_df, k_novel)", fillcolor="#fff3cd", shape=doubleoctagon];
+
+    // COVERAGE METRICS
+    subgraph cluster_coverage {
+        label="Coverage & Frequency Metrics";
+        style=filled;
+        color="#d1ecf1";
+        RawExplode [label="Explode raw recommendations\n-> itemIndex", fillcolor="#d1ecf1"];
+        ItemCounts [label="groupBy itemIndex\n-> count times_recommended", fillcolor="#d1ecf1"];
+        CoverageCalc [label="Coverage = covered_items / total_items\n(from item_lookup)", fillcolor="#d1ecf1"];
+        FreqNorm [label="Normalize times_recommended\nto 1-100 score", fillcolor="#d1ecf1"];
+        FreqPct [label="approxQuantile: 25th, 50th, 75th\n90th, 95th, 99th", fillcolor="#d1ecf1"];
+
+        RawExplode -> ItemCounts -> CoverageCalc;
+        ItemCounts -> FreqNorm -> FreqPct;
+    }
+
+    Eval -> RawExplode;
+    Eval -> ItemCounts;
+
+    // RANKING METRICS
+    subgraph cluster_ranking {
+        label="Ranking Metrics (Precision@k, Recall, MAP)";
+        style=filled;
+        color="#d1ecf1";
+        GroundData [label="data_prep.ground_data\n(userIndex, actual_items[])", fillcolor="#d1ecf1", shape=folder];
+        TrainUsers [label="data_prep.indexed_train\nselect distinct userIndex", fillcolor="#d1ecf1"];
+        ValidGT [label="join ground_data WITH train_users\n(inner join)", fillcolor="#d1ecf1"];
+        NovelExplode [label="Explode novel predicted_items\n-> itemIndex", fillcolor="#d1ecf1"];
+        JoinGT [label="JOIN novel_recs_df WITH valid_ground_truth\non userIndex -> array_intersect", fillcolor="#d1ecf1"];
+        Hits [label="Count hits = size(array_intersect)\npredicted_items, actual_items", fillcolor="#d1ecf1"];
+        Recall [label="avg_recall = mean(hits / actual_count)", fillcolor="#d1ecf1"];
+        RankingMetrics [label="RankingMetrics RDD\npredicted_items, actual_items", fillcolor="#d1ecf1"];
+        PrecisionK [label="Precision@k_novel", fillcolor="#d1ecf1"];
+        MAP [label="Mean Average Precision", fillcolor="#d1ecf1"];
+
+        GroundData -> ValidGT;
+        TrainUsers -> ValidGT;
+        NovelExplode -> JoinGT;
+        ValidGT -> JoinGT;
+        JoinGT -> Hits -> Recall;
+        JoinGT -> RankingMetrics -> PrecisionK;
+        RankingMetrics -> MAP;
+    }
+
+    Eval -> GroundData;
+    Eval -> TrainUsers;
+    Eval -> NovelExplode;
+    Eval -> JoinGT;
+    Eval -> Hits;
+    Eval -> RankingMetrics;
+
+    Eval -> ReturnMetrics [label="Return: dict\ncoverage, avg_recall,\nprecision_k, map", fillcolor="#d1ecf1"];
+
+    // OMEGA DIAGNOSTICS
+    Eval -> Diag [label="print_omega_model_diagnostics(novel_recs_df)"];
+    Diag [label="print_omega_model_diagnostics(novel_recs_df)", fillcolor="#fff3cd", shape=doubleoctagon];
+
+    Diag -> DiagExplode [label="Explode predicted_items\n-> itemIndex", fillcolor="#d1ecf1"];
+    DiagExplode -> DiagCount [label="groupBy itemIndex\n-> count times_recommended", fillcolor="#d1ecf1"];
+    DiagCount -> DiagStats [label="Distribution: median,\n90th, 95th, 99th, max", fillcolor="#d1ecf1"];
+    DiagCount -> Top1Pct [label="Top 1% items consume >30%?\n-> WARNING", fillcolor="#d1ecf1"];
+
+    DiagExplode -> PopBias [label="data_prep.item_popularity\nJOIN item_lookup\n-> popularity_score", fillcolor="#d1ecf1"];
+    PopBias -> WeightedPop [label="Weighted avg popularity\nof recommended items", fillcolor="#d1ecf1"];
+    WeightedPop -> PopWarn [label="Avg pop score > 75?\n-> bias warning", fillcolor="#d1ecf1"];
+
+    DiagExplode -> Resurrection [label="data_prep.indexed_train\ngroupBy itemIndex -> count", fillcolor="#d1ecf1"];
+    Resurrection -> Bottom50 [label="Bottom 50% items by count", fillcolor="#d1ecf1"];
+    Bottom50 -> ResRate [label="join bottom_50_items WITH\ntimes_recommended\n-> resurrection rate", fillcolor="#d1ecf1"];
+
+    // QA SUITE
+    Eval -> QA [label="run_advocate_qa_suite(novel_recs_df)"];
+    QA [label="run_advocate_qa_suite(novel_recs_df)", fillcolor="#fff3cd", shape=doubleoctagon];
+
+    QA -> Validity [label="Check: all rows have 15 recs\nNo null predicted_items", fillcolor="#d1ecf1"];
+    QA -> AmnesiaTest [label="Join indexed_train with novel_recs\narray_intersect(predicted, watched)\nCount overlaps > 0 -> FAIL", fillcolor="#d1ecf1"];
+
+    QA -> HistMeta [label="indexed_train JOIN item_lookup\nJOIN metadata_df\n-> hist_genres, hist_langs", fillcolor="#d1ecf1"];
+    QA -> RecMeta [label="novel_recs_df JOIN item_lookup\nJOIN metadata_df\n-> rec_genres, rec_langs", fillcolor="#d1ecf1"];
+    HistMeta -> HistAgg [label="groupBy userIndex\n-> collect_set genres, langs", fillcolor="#d1ecf1"];
+    RecMeta -> RecAgg [label="groupBy userIndex\n-> collect_set genres, langs", fillcolor="#d1ecf1"];
+    HistAgg -> Align [label="JOIN hist_agg WITH rec_agg\n-> array_intersect / size\n-> overlap %", fillcolor="#d1ecf1"];
+    RecAgg -> Align;
+    Align -> GenreMatch [label="avg genre_match %", fillcolor="#d1ecf1"];
+    Align -> LangMatch [label="avg lang_match %", fillcolor="#d1ecf1"];
+    GenreMatch -> GenreWarn [label="<30% -> FAIL\n>85% -> echo chamber", fillcolor="#d1ecf1"];
+
+    QA -> WhaleNewbie [label="novel_recs_df JOIN ground_data\nJOIN user_history\n-> history_size", fillcolor="#d1ecf1"];
+    WhaleNewbie -> NewbiePrec [label="Mean precision@15\nfor history_size < 10", fillcolor="#d1ecf1"];
+    WhaleNewbie -> WhalePrec [label="Mean precision@15\nfor history_size >= 30", fillcolor="#d1ecf1"];
+    WhaleNewbie -> Gap [label="abs(whale_prec - newbie_prec)\n< 0.05?", fillcolor="#d1ecf1"];
+
+    // GROUND TRUTH DISTRIBUTIONS
+    Eval -> OMPD [label="analyze_ground_truth_distributions()"];
+    OMPD [label="analyze_ground_truth_distributions()", fillcolor="#fff3cd", shape=doubleoctagon];
+    OMPD -> GtExplode [label="ground_data explode actual_items", fillcolor="#d1ecf1"];
+    GtExplode -> GtMeta [label="join item_lookup + metadata_df\n-> genres, languages", fillcolor="#d1ecf1"];
+    GtMeta -> GtGenres [label="Top 10 genres + languages\nin test interactions", fillcolor="#d1ecf1"];
+    GtMeta -> Oracle [label="History vs Actual Future\ngenre_overlap_pct, lang_overlap_pct", fillcolor="#d1ecf1"];
+
+    // MODEL COMPARISON
+    Eval -> Compare [label="compute_model_comparison_metrics(model_a_df, model_b_df, k_novel)"];
+    Compare [label="compute_model_comparison_metrics(model_a_df, model_b_df, k_novel)", fillcolor="#fff3cd", shape=doubleoctagon];
+
+    Compare -> CompJoin [label="model_a JOIN model_b on userIndex\n(inner join)", fillcolor="#d1ecf1"];
+    CompJoin -> ItemOverlap [label="size(array_intersect items_a, items_b)\n/ k_novel", fillcolor="#d1ecf1"];
+    Compare -> SemA [label="extract_semantics(model_a)\n-> genres, langs", fillcolor="#d1ecf1"];
+    Compare -> SemB [label="extract_semantics(model_b)\n-> genres, langs", fillcolor="#d1ecf1"];
+    SemA -> SemJoin [label="JOIN sem_a WITH sem_b on userIndex", fillcolor="#d1ecf1"];
+    SemB -> SemJoin;
+    SemJoin -> GenreJaccard [label="genre Jaccard\nintersect / union", fillcolor="#d1ecf1"];
+    SemJoin -> LangJaccard [label="lang Jaccard\nintersect / union", fillcolor="#d1ecf1"];
+    Compare -> ReturnComp [label="Return: dict\nusers_compared, avg_item_overlap,\navg_genre_overlap, avg_lang_overlap", fillcolor="#d1ecf1"];
+
+    Compare -> PrintComp [label="print_model_comparison_report(comparison_metrics)", fillcolor="#f8d7da"];
+    PrintComp [label="print_model_comparison_report(comparison_metrics)", fillcolor="#f8d7da", shape=folder];
+    PrintComp -> PrintItem [label="Print item overlap % + status", fillcolor="#f8d7da"];
+    PrintComp -> PrintSem [label="Print genre/lang Jaccard %", fillcolor="#f8d7da"];
+}

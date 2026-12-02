@@ -1,0 +1,108 @@
+digraph AprioriModel {
+    rankdir=TB;
+    node [shape=box, style=filled, fontname="Arial"];
+    edge [fontname="Arial", fontsize=10];
+
+    // Legend
+    subgraph cluster_legend {
+        label="Legend";
+        style=dashed;
+        L_init [label="Initialization", fillcolor="#e8f4f8"];
+        L_gen [label="Generation", fillcolor="#fff3cd"];
+        L_data [label="Key DataFrames", fillcolor="#d1ecf1"];
+        L_bottleneck [label="Bottleneck", fillcolor="#f8d7da"];
+        L_save [label="Checkpoint", fillcolor="#d4edda"];
+    }
+
+    Init [label="AprioriModelPipeline.__init__(spark, config, data_prep)", fillcolor="#e8f4f8"];
+    Init -> Gen [label="generate_recommendations(k_novel, k_raw)"];
+
+    Gen [label="generate_recommendations(k_novel, k_raw)", fillcolor="#fff3cd", shape=doubleoctagon];
+
+    subgraph cluster_similarity {
+        label="Similarity Matrix Preparation";
+        style=filled;
+        color="#fff3cd";
+        AprioriRead [label="spark.read.parquet(apriori_results_path)\nschema: item_id, similar_items[]\n(struct: item_id, score)", fillcolor="#fff3cd"];
+        Slice [label="slice(similar_items, 1, 20)", fillcolor="#fff3cd"];
+        Explode [label="Explode similar_items\n-> source_item_id, rec_item_id, raw_score", fillcolor="#fff3cd"];
+        LookupSrc [label="join item_lookup\non source_item_id = item_id\n(BROADCAST)", fillcolor="#fff3cd"];
+        GetSource [label="Select: source_itemIndex", fillcolor="#fff3cd"];
+        LookupRec [label="join item_lookup\non rec_item_id = item_id\n(BROADCAST)", fillcolor="#fff3cd"];
+        IndexedSim [label="INDEXED_SIM\n(source_itemIndex, rec_itemIndex, raw_score)\nbroadcast cached", fillcolor="#d1ecf1"];
+
+        AprioriRead -> Slice -> Explode -> LookupSrc -> GetSource -> LookupRec -> IndexedSim;
+    }
+
+    Gen -> AprioriRead;
+
+    subgraph cluster_user_hist {
+        label="User History";
+        style=filled;
+        color="#fff3cd";
+        UserHist [label="indexed_train\nuserIndex, itemIndex->source_itemIndex", fillcolor="#fff3cd"];
+        Watched [label="indexed_train groupBy userIndex\ncollect_set itemIndex\n-> watched_items", fillcolor="#fff3cd"];
+        WatchedArr [label="WATCHED_ARRAYS\n(userIndex, watched_items[])", fillcolor="#d1ecf1"];
+
+        Watched -> WatchedArr;
+    }
+
+    Gen -> UserHist;
+    Gen -> Watched;
+
+    // MAIN BOTTLENECK
+    SH_Join [label="JOIN user_hist ON source_itemIndex\n\nMAIN BOTTLENECK\n~100M rows x ~1M sim pairs -> ~2B+ output\ngroupBy userIndex, rec_itemIndex\nsum raw_score -> total_score", fillcolor="#f8d7da", shape=hexagon];
+    IndexedSim -> SH_Join;
+    UserHist -> SH_Join;
+
+    UserScores [label="USER_SCORES\n(userIndex, rec_itemIndex, total_score)", fillcolor="#d1ecf1"];
+    SH_Join -> UserScores;
+
+    // 2nd BOTTLENECK
+    PackCandidates [label="Pack into sort_struct:\nneg_score, rec_itemIndex, total_score", fillcolor="#fff3cd"];
+    UserScores -> PackCandidates;
+
+    UserCandGroup [label="groupBy userIndex\narray_sort collect_list sort_struct\n\n2nd BOTTLENECK", fillcolor="#f8d7da", shape=hexagon];
+    PackCandidates -> UserCandGroup;
+
+    UserCandidates [label="USER_CANDIDATES\n(userIndex, sorted_candidates[])", fillcolor="#d1ecf1"];
+    UserCandGroup -> UserCandidates;
+
+    // 3rd BOTTLENECK
+    WatchedJoin [label="JOIN watched_arrays ON userIndex\n\n3rd BOTTLENECK", fillcolor="#f8d7da", shape=hexagon];
+    UserCandidates -> WatchedJoin;
+    WatchedArr -> WatchedJoin;
+
+    NovelFilter [label="Filter watched out:\nfilter(sorted_candidates, x ->\nNOT array_contains(watched_items, x.rec_itemIndex))", fillcolor="#fff3cd"];
+    WatchedJoin -> NovelFilter;
+
+    NovelRecs [label="APRIORI_NOVEL_RECS\n(userIndex, predicted_items[])\nslice(novel_candidates, 1, k_novel)\ncached", fillcolor="#d1ecf1", shape=folder];
+    NovelFilter -> NovelRecs;
+
+    RawRecs [label="APRIORI_RAW_RECS\n(userIndex, recommendations[]\nstruct(itemIndex, rating))\nslice(novel_candidates, 1, k_raw)\ncached", fillcolor="#d1ecf1", shape=folder];
+    WatchedJoin -> RawRecs;
+
+    Gen -> SaveCheckpoint [label="save_model_checkpoint()", fillcolor="#d4edda"];
+    SaveCheckpoint [label="apriori_raw_recs, apriori_novel_recs -> parquet", fillcolor="#d4edda", shape=folder];
+
+    Gen -> LoadCheckpoint [label="load_model_checkpoint()", fillcolor="#d4edda"];
+    LoadCheckpoint [label="parquet -> apriori_raw_recs, apriori_novel_recs", fillcolor="#d4edda", shape=folder];
+
+    Gen -> GetUserRecs [label="get_recommendations_userId(user_id)", fillcolor="#d4edda"];
+    GetUserRecs -> UserIdLookup [label="query temp_path/user_lookup\nfor userIndex", fillcolor="#d4edda"];
+    UserIdLookup -> FilterRaw [label="filter apriori_raw_recs\nfor userIndex", fillcolor="#d4edda"];
+    FilterRaw -> ExplodeRecs [label="Explode recommendations\n-> itemIndex, apriori_score", fillcolor="#d4edda"];
+    ExplodeRecs -> ShowRecs [label="join item_lookup + metadata\n-> title, Genres, score", fillcolor="#d4edda"];
+
+    // Bottleneck summary
+    subgraph cluster_bottlenecks {
+        label="Bottleneck Summary";
+        style=filled;
+        color="#f8d7da";
+        B1 [label="Step 1: Main Join (lines 56-61)\n~100M rows x ~1M sim pairs\n-> ~2B+ intermediate rows", fillcolor="#f8d7da"];
+        B2 [label="Step 2: groupBy with array_sort (lines 68-82)\nFull shuffle of all candidates per user", fillcolor="#f8d7da"];
+        B3 [label="Step 3: Join with watched_arrays (lines 84-91)\nAnother groupBy + join over 2.5M users", fillcolor="#f8d7da"];
+
+        B1 -> B2 -> B3;
+    }
+}

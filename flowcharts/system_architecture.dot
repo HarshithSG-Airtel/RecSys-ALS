@@ -1,0 +1,100 @@
+digraph SystemArchitecture {
+    rankdir=LR;
+    node [shape=box, style=filled, fontname="Arial"];
+    edge [fontname="Arial", fontsize=10];
+
+    subgraph cluster_entry {
+        label="ENTRY POINTS";
+        style=filled;
+        color="#f0f0f0";
+        MLFlow [label="MLFlow.py\nMain entry point\nParallel grid search", fillcolor="#f0f0f0"];
+        Notebook1 [label="trainAndLoad.ipynb\nFull training + inference", fillcolor="#f0f0f0"];
+        Notebook2 [label="compare_models.ipynb\nALS vs Apriori comparison", fillcolor="#f0f0f0"];
+    }
+
+    subgraph cluster_data {
+        label="DATA LAYER";
+        style=filled;
+        color="#e8f4f8";
+        Config [label="config.py\nCONFIG + ALS_MODEL_PARAMS", fillcolor="#e8f4f8"];
+        Spark [label="SparkSession\nconnect_spark_session()", fillcolor="#e8f4f8"];
+    }
+
+    subgraph cluster_prep {
+        label="DATA PREPARATION";
+        style=filled;
+        color="#fff3cd";
+        DP [label="DataPreparation\nutils/dataPipeline.py", fillcolor="#fff3cd", shape=box3d];
+    }
+
+    subgraph cluster_models {
+        label="MODEL PIPELINES";
+        style=filled;
+        color="#d4edda";
+        ALS [label="ALSModelPipeline\nutils/ALSModelPipeline.py", fillcolor="#d4edda", shape=box3d];
+        Apriori [label="AprioriModelPipeline\nutils/AprioriModelPipeline.py", fillcolor="#d4edda", shape=box3d];
+    }
+
+    subgraph cluster_eval {
+        label="EVALUATION";
+        style=filled;
+        color="#d1ecf1";
+        RE [label="RecommendationEvaluator\nutils/RecommendationEvaluator.py", fillcolor="#d1ecf1", shape=box3d];
+    }
+
+    subgraph cluster_misc {
+        label="MISCELLANEOUS";
+        style=filled;
+        color="#f8f8f8";
+        UOA [label="user_overlap_analysis.py", fillcolor="#f8f8f8"];
+    }
+
+    // Entry point connections
+    MLFlow -> Config;
+    MLFlow -> Spark;
+    MLFlow -> DP;
+    
+    Notebook1 -> Config;
+    Notebook1 -> Spark;
+    Notebook1 -> DP;
+    Notebook1 -> ALS;
+    
+    Notebook2 -> Config;
+    Notebook2 -> Spark;
+    Notebook2 -> DP;
+    Notebook2 -> ALS;
+    Notebook2 -> Apriori;
+    Notebook2 -> RE;
+
+    // Core dependencies
+    DP -> ALS;
+    DP -> Apriori;
+    DP -> RE;
+    DP -> UOA;
+
+    ALS -> RE;
+    Apriori -> RE;
+
+    // Key data flows
+    subgraph cluster_flow {
+        label="Key Data Flows";
+        style=filled;
+        color="#f0f0f0";
+        F1 [label="GCS Parquet -> playtime_train_df\nplaytime_test_df\nclick_train\nclick_test\nmetadata_df", fillcolor="#f0f0f0"];
+        F2 [label="combined_train_df\ncombined_test_df -> indexed_train\nindexed_test\nground_data\nitem_lookup\nuser_lookup", fillcolor="#f0f0f0"];
+        F3 [label="indexed_train -> als_model\nals_raw_recs -> als_novel", fillcolor="#f0f0f0"];
+        F4 [label="apriori_results_path -> apriori_novel_recs\napriori_raw_recs", fillcolor="#f0f0f0"];
+        F5 [label="raw_recs_df + novel_recs_df + ground_data\n-> coverage, precision, recall, MAP", fillcolor="#f0f0f0"];
+
+        F1 -> F2 -> F3;
+        F1 -> F2 -> F4;
+        F3 -> F5;
+        F4 -> F5;
+    }
+
+    MLFlow -> F1 [style=invis];
+    DP -> F2 [style=invis];
+    ALS -> F3 [style=invis];
+    Apriori -> F4 [style=invis];
+    RE -> F5 [style=invis];
+}

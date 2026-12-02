@@ -1,0 +1,91 @@
+digraph ALSModel {
+    rankdir=TB;
+    node [shape=box, style=filled, fontname="Arial"];
+    edge [fontname="Arial", fontsize=10];
+
+    // Legend
+    subgraph cluster_legend {
+        label="Legend";
+        style=dashed;
+        L_init [label="Initialization", fillcolor="#e8f4f8"];
+        L_train [label="Training", fillcolor="#fff3cd"];
+        L_novel [label="Novel Pipeline", fillcolor="#fff3cd"];
+        L_data [label="Key DataFrames", fillcolor="#d1ecf1"];
+        L_save [label="Checkpoint", fillcolor="#d4edda"];
+    }
+
+    Init [label="ALSModelPipeline.__init__(spark, config, data_prep)", fillcolor="#e8f4f8"];
+    Init -> Train [label="train_ALS(als_params)"];
+
+    Train [label="train_ALS(als_params)\nals_params: rank, maxIter, alpha,\nregParam, coldStartStrategy,\nk_novel=15, k_raw_recs=50", fillcolor="#fff3cd", shape=doubleoctagon];
+
+    ALS_Fit [label="ALS.fit(indexed_train)\nuserCol=userIndex\nitemCol=itemIndex\nratingCol=confidence\nimplicitPrefs=True", fillcolor="#fff3cd"];
+    Train -> ALS_Fit;
+
+    AlsModel [label="ALS_MODEL\n(trained ALS model)", fillcolor="#d1ecf1", shape=folder];
+    ALS_Fit -> AlsModel;
+
+    Train -> RecAll [label="recommendForAllUsers(k_raw_recs)"];
+    RecAll [label="recommendForAllUsers(k_raw_recs)", fillcolor="#fff3cd"];
+    RawRecs [label="ALS_RAW_RECS\n(userIndex, recommendations[]\nstruct(itemIndex, rating))", fillcolor="#d1ecf1", shape=folder];
+    RecAll -> RawRecs;
+
+    Train -> Novel [label="_generate_novel_recommendations"];
+    Novel [label="_generate_novel_recommendations(raw_recs_df, k_novel)", fillcolor="#fff3cd", shape=doubleoctagon];
+
+    Novel -> ExplodeRaw [label="Explode recommendations\n-> userIndex, itemIndex, als_rating", fillcolor="#fff3cd"];
+    Novel -> HistDf [label="indexed_train JOIN\nitem_lookup\nJOIN metadata_df", fillcolor="#fff3cd"];
+
+    HistDf -> UserProfiles [label="groupBy userIndex\n-> collect_set watched_items\ncollect_set hist_genres", fillcolor="#fff3cd"];
+
+    ExplodeRaw -> JoinProfile [label="JOIN user_profiles on userIndex", fillcolor="#fff3cd"];
+    JoinProfile -> NovelFilter [label="FILTER: NOT array_contains\n(watched_items, itemIndex)", fillcolor="#fff3cd"];
+    NovelFilter -> NovelExploded [label="novel_exploded\n(unwatched items only)", fillcolor="#d1ecf1"];
+
+    NovelExploded -> PopJoin [label="JOIN item_popularity\n(itemIndex, user_count)", fillcolor="#fff3cd"];
+    PopJoin -> PopCalc [label="base_score = als_rating /\nlog10(user_count + 10)", fillcolor="#fff3cd"];
+
+    PopCalc -> GenreBoost [label="Applying Semantic Genre Boost", fillcolor="#fff3cd"];
+    GenreBoost -> ItemGenres [label="JOIN item_lookup\nJOIN metadata_df\n-> item_genres", fillcolor="#fff3cd"];
+    ItemGenres -> GenreOverlap [label="genre_overlap_count =\nsize(array_intersect(item_genres, hist_genres))", fillcolor="#fff3cd"];
+    GenreOverlap -> FinalScore [label="final_score = base_score *\n(1.0 + 0.15 * genre_overlap_count)", fillcolor="#fff3cd"];
+
+    FinalScore -> RankWindow [label="Window partitionBy userIndex\norderBy final_score DESC\nrow_number()", fillcolor="#fff3cd"];
+    RankWindow -> TopK [label="FILTER rank <= k_novel", fillcolor="#fff3cd"];
+
+    TopK -> NovelCollect [label="groupBy userIndex\n-> collect_list itemIndex -> predicted_items\n-> collect_list final_score -> genre_scores", fillcolor="#fff3cd"];
+    NovelCollect -> NovelCached [label="ALS_NOVEL (novel_recs_df)\n(userIndex, predicted_items[], genre_scores[])\ncached", fillcolor="#d1ecf1", shape=folder];
+
+    Train -> SaveCheckpoint [label="save_model_checkpoint()", fillcolor="#d4edda"];
+    SaveCheckpoint [label="als_model -> ALSModel.save()\nals_raw_recs, als_novel -> parquet", fillcolor="#d4edda", shape=folder];
+
+    Train -> LoadCheckpoint [label="load_model_checkpoint()", fillcolor="#d4edda"];
+    LoadCheckpoint [label="ALSModel.load()\nparquet -> als_raw_recs, als_novel", fillcolor="#d4edda", shape=folder];
+
+    Train -> GetUserRecs [label="get_recommendations_userId(userId)", fillcolor="#d4edda"];
+    GetUserRecs -> UserIdLookup [label="query user_lookup for userIndex", fillcolor="#d4edda"];
+    UserIdLookup -> FilterNovel [label="filter als_novel for userIndex", fillcolor="#d4edda"];
+    FilterNovel -> ShowRecs [label="join item_lookup + metadata\n+ item_popularity\n-> title, Genres, score", fillcolor="#d4edda"];
+
+    Train -> GetRandom [label="get_recommendations_random_user()", fillcolor="#d4edda"];
+    GetRandom -> RandUser [label="orderBy rand first\nfilter history_size >= threshold", fillcolor="#d4edda"];
+    RandUser -> GetUserRecs;
+
+    Train -> ShowAll [label="show_all_recos_userId(userId)", fillcolor="#d4edda"];
+    ShowAll -> UserIdLookup2 [label="query user_lookup for userIndex", fillcolor="#d4edda"];
+    UserIdLookup2 -> FilterRaw [label="filter als_raw_recs for userIndex", fillcolor="#d4edda"];
+    FilterRaw -> ShowRaw [label="show raw recommendations", fillcolor="#d4edda"];
+
+    subgraph cluster_novel_pipeline {
+        label="Novel Recommendations Pipeline";
+        style=filled;
+        color="#d1ecf1";
+        rank=same;
+        NovelExploded;
+        PopCalc;
+        GenreBoost;
+        FinalScore;
+        TopK;
+        NovelCached;
+    }
+}

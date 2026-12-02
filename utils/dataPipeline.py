@@ -9,10 +9,10 @@ from pyspark.sql import SparkSession
 # If you use 'col' or 'lower' explicitly without the 'F.' prefix:
 from pyspark.sql.functions import col, lower
 
-def connect_spark_session():
-    app_name = "RecSysPipeline"
+def connect_spark_session(app_name="RecSysPipeline"):
     spark = SparkSession.builder \
         .appName(app_name) \
+        .config("spark.submit.deployMode", "client") \
         .config("spark.sql.shuffle.partitions", "4000") \
         .config("spark.executor.memoryOverhead", "4g") \
         .config("spark.sql.files.ignoreCorruptFiles", "true") \
@@ -53,8 +53,8 @@ class DataPreparation:
         self.decay = decay
         
         # Raw & Processed DataFrames
-        self.train_df = None
-        self.test_df = None
+        self.playtime_train_df = None
+        self.playtime_test_df = None
         self.labeled_stats = None
         self.playtime_test = None
         self.click_test = None
@@ -172,8 +172,8 @@ class DataPreparation:
     
     def _get_labeled_playtime_data(self):
         playtime_train, playtime_test = self._read_and_filter_data(self.config["playtime_history_path"])
-        self.train_df = playtime_train
-        self.test_df = playtime_test
+        self.playtime_train_df = playtime_train
+        self.playtime_test_df = playtime_test
         print("self train and test df have been assigned")
         
         train_combined_stats = self._aggregate_user_playtime(playtime_train)
@@ -296,6 +296,22 @@ class DataPreparation:
             
         print(f"Successfully added {len(normalized_data)} custom users to the training data.")
 
+    def _build_index_lookup(self, id_df, id_col, index_col):
+        """
+        Builds a DETERMINISTIC id -> index lookup.
+        `rdd.sorted()` fixes a total order before zipWithIndex, so the same
+        set of ids always maps to the same indices across rebuilds.
+        (BUG #1: unsorted zipWithIndex used to permute ids every rebuild,
+        silently invalidating every model checkpoint trained on an older
+        data checkpoint.)
+        """
+        return id_df.select(id_col).distinct() \
+            .rdd.map(lambda row: row[id_col]) \
+            .sortBy(lambda v: v) \
+            .zipWithIndex() \
+            .toDF([id_col, index_col]) \
+            .withColumn(index_col, F.col(index_col).cast("int"))
+
     def build_indices_and_ground_truth(self, penalize_popularity=True):
         print("Filtering users, capping whales, applying signal floors, and building indexes...")
         train_data = self.combined_train_df
@@ -352,10 +368,8 @@ class DataPreparation:
         valid_users = als_input_base.select("userId").distinct()
         test_filtered = self.combined_test_df.join(valid_users, "userId")
         
-        distinct_users = valid_users.rdd.zipWithIndex().toDF(["user_struct", "userIndex"]) \
-            .select(F.col("user_struct.*"), F.col("userIndex").cast("int"))
-        distinct_items = als_input_base.select("item_id").distinct().rdd.zipWithIndex().toDF(["item_struct", "itemIndex"]) \
-            .select(F.col("item_struct.*"), F.col("itemIndex").cast("int"))
+        distinct_users = self._build_index_lookup(valid_users, "userId", "userIndex")
+        distinct_items = self._build_index_lookup(als_input_base, "item_id", "itemIndex")
         
         distinct_users.write.mode("overwrite").parquet(f"{self.config['temp_path']}/user_lookup")
         distinct_items.write.mode("overwrite").parquet(f"{self.config['temp_path']}/item_lookup")
@@ -388,6 +402,11 @@ class DataPreparation:
             "ground_data": self.ground_data,
             "item_lookup": self.item_lookup,
             "user_lookup": self.user_lookup,
+            "click_train": self.click_train,
+            "click_test": self.click_test,
+            "labeled_stats": self.labeled_stats,
+            "playtime_train_df": self.playtime_train_df,
+            "playtime_test_df": self.playtime_test_df,
             "combined_train_df": self.combined_train_df,
             "combined_test_df": self.combined_test_df,
             "metadata_df": self.metadata_df,
@@ -418,6 +437,32 @@ class DataPreparation:
             self.combined_test_df = self.spark.read.parquet(f"{checkpoint_path}/combined_test_df")
             self.indexed_test = self.spark.read.parquet(f"{checkpoint_path}/indexed_test").cache()
             self.item_popularity = self.spark.read.parquet(f"{checkpoint_path}/item_popularity").cache()
+
+            # Optionally load click_train and click_test if present
+            try:
+                self.click_train = self.spark.read.parquet(f"{checkpoint_path}/click_train")
+            except Exception:
+                self.click_train = None
+            try:
+                self.click_test = self.spark.read.parquet(f"{checkpoint_path}/click_test")
+            except Exception:
+                self.click_test = None
+
+            # Optionally load labeled_stats (playtime with confidence scores)
+            try:
+                self.labeled_stats = self.spark.read.parquet(f"{checkpoint_path}/labeled_stats")
+            except Exception:
+                self.labeled_stats = None
+
+            # Optionally load raw playtime train/test
+            try:
+                self.playtime_train_df = self.spark.read.parquet(f"{checkpoint_path}/playtime_train_df")
+            except Exception:
+                self.playtime_train_df = None
+            try:
+                self.playtime_test_df = self.spark.read.parquet(f"{checkpoint_path}/playtime_test_df")
+            except Exception:
+                self.playtime_test_df = None
 
             print("Checkpoint loaded successfully! Ready for training or inference.")
         except Exception as e:
@@ -548,3 +593,72 @@ class DataPreparation:
         # Cleanup cached DFs
         user_counts.unpersist()
         item_counts.unpersist()
+
+    def print_individual_data_diagnostics(data_prep):
+        """
+        Analyzes the prepared training data to determine the computational footprint 
+        by breaking down Playtime vs. Click data, and then the Combined result.
+        """
+        if data_prep.combined_train_df is None:
+            print("Error: combined_train_df is empty. Run prepare_features_and_metadata() first.")
+            return
+
+        print("\n" + "="*80)
+        print("INDIVIDUAL DATA SOURCE COMPLEXITY & SIZING")
+        print("="*80)
+
+        # Helper function to compute metrics for any dataframe
+        def get_matrix_metrics(df, name):
+            if df is None:
+                return None
+                
+            df = df.cache()
+            interactions = df.count()
+            users = df.select(F.approx_count_distinct("userId")).collect()[0][0]
+            items = df.select(F.approx_count_distinct("item_id")).collect()[0][0]
+            
+            possible_interactions = users * items
+            sparsity = 1.0 - (interactions / possible_interactions) if possible_interactions > 0 else 1.0
+            
+            df.unpersist()
+            
+            return {
+                "name": name,
+                "interactions": interactions,
+                "users": users,
+                "items": items,
+                "sparsity": sparsity
+            }
+
+        # 1. Playtime Data (Using labeled_stats which holds the filtered/ranked playtime data)
+        playtime_metrics = get_matrix_metrics(data_prep.labeled_stats, "Playtime History")
+
+        # 2. Click Data (Filtering for quality clicks just like your preparation code does)
+        quality_clicks_df = data_prep.click_train.filter(F.col("quality_click_flag") == 1)
+        click_metrics = get_matrix_metrics(quality_clicks_df, "Click History (Quality Only)")
+
+        # 3. Combined Final Data
+        combined_metrics = get_matrix_metrics(data_prep.combined_train_df, "Final Combined Training Data")
+
+        # --- Printing the Report ---
+        for metrics in [playtime_metrics, click_metrics, combined_metrics]:
+            if metrics is None:
+                continue
+                
+            print(f"\n[{metrics['name'].upper()}]")
+            print(f"  Total Unique Users: {metrics['users']:,}")
+            print(f"  Total Unique Items: {metrics['items']:,}")
+            print(f"  Total Interactions: {metrics['interactions']:,}")
+            
+            avg_interactions = metrics['interactions'] / metrics['users'] if metrics['users'] > 0 else 0
+            print(f"  Avg Interactions/User: {avg_interactions:.1f}")
+            print(f"  Matrix Sparsity:       {metrics['sparsity'] * 100:.4f}%")
+
+        print("\n" + "="*80)
+        
+        # Quick comparative insight for your senior
+        if playtime_metrics and click_metrics:
+            click_ratio = (click_metrics['interactions'] / 
+                        (playtime_metrics['interactions'] + click_metrics['interactions'])) * 100
+            print(f"Insight: {click_ratio:.1f}% of your raw training volume comes from clicks.")
+        print("="*80 + "\n")

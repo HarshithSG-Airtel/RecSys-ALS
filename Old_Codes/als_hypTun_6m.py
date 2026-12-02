@@ -58,8 +58,8 @@ class RecommendationDataPipeline:
     def __init__(self, spark, config):
         self.spark = spark
         self.config = config
-        self.train_df = None
-        self.test_df = None
+        self.playtime_train_df = None
+        self.playtime_test_df = None
         self.metadata_df = None
         self.indexed_train = None
         self.indexed_test = None
@@ -87,8 +87,8 @@ class RecommendationDataPipeline:
         test_paths = self._get_valid_paths(self.config['watch_history_path'], 0, self.config['test_days'])
         train_paths = self._get_valid_paths(self.config['watch_history_path'], self.config['test_days'], self.config['test_days'] + self.config['train_days'])
         
-        self.test_df = self._read_and_union_paths(test_paths)
-        self.train_df = self._read_and_union_paths(train_paths)
+        self.playtime_test_df = self._read_and_union_paths(test_paths)
+        self.playtime_train_df = self._read_and_union_paths(train_paths)
         
         # Load Metadata
         tv_df = self.spark.read.parquet(f"{self.config['db_path']}{self.config['date']}/enriched_tv.parquet")
@@ -110,10 +110,10 @@ class RecommendationDataPipeline:
         print("Filtering users, aggregating playtime, and building indexes...")
         
         # 1. Overlapping Users & Aggregation
-        common_users = self.train_df.select("userId").distinct().join(self.test_df.select("userId").distinct(), "userId")
-        
-        train_filtered = self.train_df.join(common_users, "userId")
-        test_filtered = self.test_df.join(common_users, "userId")
+common_users = self.playtime_train_df.select("userId").distinct().join(self.playtime_test_df.select("userId").distinct(), "userId")
+
+        train_filtered = self.playtime_train_df.join(common_users, "userId")
+        test_filtered = self.playtime_test_df.join(common_users, "userId")
         
         train_stats = train_filtered.groupBy("userId", "item_id") \
             .agg(F.sum("total_play_time_sec").alias("total_playtime_combined")) \

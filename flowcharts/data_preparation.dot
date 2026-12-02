@@ -1,0 +1,140 @@
+digraph DataPreparation {
+    rankdir=TB;
+    node [shape=box, style=filled, fontname="Arial"];
+    edge [fontname="Arial", fontsize=10];
+
+    // Legend
+    subgraph cluster_legend {
+        label="Legend";
+        style=dashed;
+        L_init [label="Initialization", fillcolor="#e8f4f8"];
+        L_prep [label="Feature Engineering", fillcolor="#fff3cd"];
+        L_build [label="Indexing", fillcolor="#d4edda"];
+        L_save [label="Save/Load", fillcolor="#f8d7da"];
+        L_data [label="Key DataFrames", fillcolor="#d1ecf1"];
+    }
+
+    Config [label="config dict\nbase_date_str, db_path, temp_path\ntest_days=30, train_days=90\nplaytime_history_path\nclick_history_path", fillcolor="#f0f0f0", shape=note];
+    Spark [label="SparkSession\nconnect_spark_session()", fillcolor="#e8f4f8"];
+    Init [label="DataPreparation.__init__(spark, config, decay=False)", fillcolor="#e8f4f8"];
+
+    Config -> Spark -> Init;
+
+    Init -> Prep [label="prepare_features_and_metadata()"];
+    
+    Prep [label="prepare_features_and_metadata()", fillcolor="#fff3cd", shape=doubleoctagon];
+
+    subgraph cluster_playtime {
+        label="Playtime Data Path";
+        style=filled;
+        color="#fff3cd";
+        PT_Read [label="_read_and_filter_data(playtime_history_path)", fillcolor="#fff3cd"];
+        PT_Fetch [label="_read_valid_paths_flat\nreads parquet day partitions\ntest: 0..30 days ago\ntrain: 30..120 days ago", fillcolor="#fff3cd"];
+        PT_Filter [label="Filter: common users only\n(inner join on userId)", fillcolor="#fff3cd"];
+        PT_Agg [label="_aggregate_user_playtime\ngroupBy userId, item_id\nsum total_play_time_sec\n-> total_playtime_combined", fillcolor="#fff3cd"];
+        PT_Label [label="_assign_confidence_scores\npercent_rank -> rank buckets -> confidence", fillcolor="#fff3cd"];
+        PT_Features [label="userId, item_id,\nconfidence [, recent_decay_factor]", fillcolor="#d1ecf1"];
+
+        PT_Read -> PT_Fetch -> PT_Filter -> PT_Agg -> PT_Label -> PT_Features;
+    }
+
+    subgraph cluster_clicks {
+        label="Click Data Path";
+        style=filled;
+        color="#fff3cd";
+        CK_Read [label="_read_and_filter_data(click_history_path)", fillcolor="#fff3cd"];
+        CK_Filter [label="Filter: quality_click_flag == 1", fillcolor="#fff3cd"];
+        CK_Conf [label="Assign confidence = 2.0\ndistinct userId, item_id", fillcolor="#fff3cd"];
+        CK_Features [label="userId, item_id,\nconfidence = 2.0", fillcolor="#d1ecf1"];
+
+        CK_Read -> CK_Filter -> CK_Conf -> CK_Features;
+    }
+
+    Prep -> PT_Read;
+    Prep -> CK_Read;
+
+    Union [label="unionByName\nplaytime + clicks", fillcolor="#fff3cd"];
+    PT_Features -> Union;
+    CK_Features -> Union;
+
+    Union -> CT_Group [label="groupBy userId, item_id\nagg max(confidence)\n[max(recent_decay_factor)]", fillcolor="#fff3cd"];
+
+    CT_Filt [label="Filter: NOT contains MATCH\nNOT contains HIGHLIGHTS", fillcolor="#fff3cd"];
+    CT_Group -> CT_Filt;
+
+    CombinedTrain [label="COMBINED_TRAIN_DF\n(userId, item_id, confidence\n[, recent_decay_factor])", fillcolor="#d1ecf1", shape=folder];
+    CT_Filt -> CombinedTrain;
+
+    PT_Test [label="playtime_test: userId, item_id", fillcolor="#fff3cd"];
+    CK_Test [label="click_test: userId, item_id", fillcolor="#fff3cd"];
+    PT_Features -> PT_Test;
+    CK_Filter -> CK_Test;
+
+    PT_TUnion [label="unionByName, distinct", fillcolor="#fff3cd"];
+    PT_Test -> PT_TUnion;
+    CK_Test -> PT_TUnion;
+
+    CT_TestFilt [label="Filter: NOT MATCH\nNOT HIGHLIGHTS", fillcolor="#fff3cd"];
+    PT_TUnion -> CT_TestFilt;
+
+    CombinedTest [label="COMBINED_TEST_DF\n(userId, item_id)", fillcolor="#d1ecf1", shape=folder];
+    CT_TestFilt -> CombinedTest;
+
+    subgraph cluster_metadata {
+        label="Metadata";
+        style=filled;
+        color="#d4edda";
+        Meta [label="Load enriched_tv.parquet\n+ enriched_movie.parquet", fillcolor="#d4edda"];
+        MetaClean [label="Filter: XstreamContentIds not empty\npublished == True\nExplode XstreamContentIds -> item_id\nSelect: item_id, title, language, Genres", fillcolor="#d4edda"];
+        Metadata [label="METADATA_DF\n(item_id, title, original_language, Genres)", fillcolor="#d1ecf1", shape=folder];
+
+        Meta -> MetaClean -> Metadata;
+    }
+
+    Prep -> Meta;
+
+    CombinedTrain -> BuildIdx [label="build_indices_and_ground_truth()"];
+    CombinedTest -> BuildIdx;
+
+    subgraph cluster_indexing {
+        label="Indexing Pipeline";
+        style=filled;
+        color="#d4edda";
+        WhaleCap [label="Cap whales to top 40\nby decay_factor or confidence desc", fillcolor="#d4edda"];
+        PopCalc [label="Calculate item_popularity\ngroupBy item_id -> count userId\nmin-max normalize -> popularity_score\npopularity_penalty = 1/log10(user_count+10)", fillcolor="#d4edda"];
+        UserFilter [label="Filter users by\ndistinct_content_count >= threshold", fillcolor="#d4edda"];
+        UserLookup [label="user_lookup\n(userId -> userIndex)\nwrite to temp_path", fillcolor="#d1ecf1", shape=folder];
+        ItemLookup [label="item_lookup\n(item_id -> itemIndex)\nwrite to temp_path", fillcolor="#d1ecf1", shape=folder];
+
+        WhaleCap -> PopCalc -> UserFilter;
+        UserFilter -> UserLookup;
+        UserFilter -> ItemLookup;
+    }
+
+    BuildIdx -> WhaleCap;
+
+    IndexedTrain [label="INDEXED_TRAIN\n(userIndex, itemIndex, confidence)\ncached", fillcolor="#d1ecf1", shape=folder];
+    UserFilter -> IndexedTrain;
+
+    IndexedTest [label="INDEXED_TEST\n(userIndex, itemIndex)\ncached", fillcolor="#d1ecf1", shape=folder];
+    CombinedTest -> IndexedTest;
+
+    GroundData [label="groupBy userIndex\ncollect_set itemIndex\n-> actual_items", fillcolor="#d4edda"];
+    IndexedTest -> GroundData;
+
+    Ground [label="GROUND_DATA\n(userIndex, actual_items[])\ncached", fillcolor="#d1ecf1", shape=folder];
+    GroundData -> Ground;
+
+    ItemPop [label="ITEM_POPULARITY\n(item_id, user_count,\npopularity_score, popularity_penalty)", fillcolor="#d1ecf1", shape=folder];
+    PopCalc -> ItemPop;
+
+    Save [label="save_data_checkpoint()\nwrites all 14 DataFrames\nto temp_path/checkpoint_folder/", fillcolor="#f8d7da", shape=folder];
+    Load [label="load_data_checkpoint()\nreads all 14 DataFrames\nfrom temp_path/checkpoint_folder/", fillcolor="#f8d7da", shape=folder];
+    BuildIdx -> Save;
+    BuildIdx -> Load;
+
+    PrintFunnel [label="print_data_funnel_metrics()\nOmega-level diagnostics:\nmatrix shape, sparsity,\nuser/item distributions,\nconfidence variance", fillcolor="#d4edda"];
+    PrintIndiv [label="print_individual_data_diagnostics()\nPer-source sizing:\nplaytime vs click vs combined", fillcolor="#d4edda"];
+    BuildIdx -> PrintFunnel;
+    BuildIdx -> PrintIndiv;
+}

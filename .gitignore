@@ -1,2 +1,7 @@
 __pycache__/
 *.pyc
+
+# agent session memory (local-only, not shared)
+AGENTS.md
+PROJECT_INSTRUCTOR.md
+PROJECT_TRACKER.md

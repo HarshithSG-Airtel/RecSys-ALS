@@ -28,8 +28,18 @@ class AprioriModelPipeline:
         # 1. Read pre-computed Apriori results for the configured day
         #    (each day= partition is a full snapshot of active items,
         #     recomputed daily — 99.7% item overlap vs previous day)
-        apriori_df = self.spark.read.parquet(self.config['apriori_results_path']) \
-            .filter(F.col("day") == self.config['apriori_results_day'])
+
+        
+        # BUG #6 fix (2026-12-02, user-approved): read ONLY the pinned
+        # partition instead of the whole directory. The upstream job
+        # changed its schema on 2026-11-09 (score FLOAT→DOUBLE + ln/cp/
+        # genres/type side fields; one day used field name `reco`), and
+        # Spark 3.5 cannot merge the FLOAT-score and DOUBLE-score schema
+        # families across the 757 partitions — a directory-level read dies
+        # with CANNOT_MERGE_INCOMPATIBLE_DATA_TYPE. One partition = one
+        # schema. Test: tests/test_apriori_schema_drift.py
+        apriori_df = self.spark.read.parquet(
+            f"{self.config['apriori_results_path']}day={self.config['apriori_results_day']}")
         if apriori_df.count() == 0:
             raise ValueError(
                 f"No Apriori results found for day={self.config['apriori_results_day']} "

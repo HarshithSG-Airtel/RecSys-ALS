@@ -1,0 +1,19 @@
+digraph AprioriHighLevel {
+    rankdir=TB;
+    node [shape=box, style=filled, fontname="Arial", fontsize=12];
+    edge [fontname="Arial", fontsize=10];
+
+    Sim [label="Upstream Apriori sims (PRE-COMPUTED - no training here)\nclickApriori day=<pinned day> partition only\neach item -> its top-20 similar items", fillcolor="#e8f4f8"];
+
+    Map [label="Map items -> itemIndex (via item_lookup)", fillcolor="#fff3cd"];
+
+    Score [label="For each user: watched items x their similar items\nsum similarity scores per candidate item", fillcolor="#fff3cd"];
+
+    Filter [label="Novelty filter\ndrop watched items", fillcolor="#fff3cd"];
+
+    Out [label="NOVEL top-15  +  RAW top-50  per user", fillcolor="#d1ecf1", shape=folder];
+
+    Ckpt [label="apriori_checkpoint (GCS)\napriori_raw_recs + apriori_novel_recs", fillcolor="#d4edda"];
+
+    Sim -> Map -> Score -> Filter -> Out -> Ckpt;
+}

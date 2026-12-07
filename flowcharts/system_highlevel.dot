@@ -1,0 +1,35 @@
+digraph SystemHighLevel {
+    rankdir=TB;
+    node [shape=box, style=filled, fontname="Arial", fontsize=12];
+    edge [fontname="Arial", fontsize=10];
+
+    GCS [label="GCS: watch/click history, item catalog, Apriori sims (daily)", fillcolor="#e8f4f8"];
+
+    Prep [label="Data prep\none consistent snapshot: 90d train / 30d test", fillcolor="#fff3cd"];
+
+    DCK [label="default_checkpoint", fillcolor="#d4edda"];
+
+    subgraph cluster_models {
+        label="Models (both run on the SAME data snapshot)";
+        style=dashed;
+        ALS [label="ALS - trains a factor model from history", fillcolor="#fff3cd"];
+        AP [label="Apriori - joins history x upstream item sims", fillcolor="#fff3cd"];
+    }
+
+    ACK [label="als_checkpoint", fillcolor="#d4edda"];
+    PCK [label="apriori_checkpoint", fillcolor="#d4edda"];
+
+    Serve [label="Serving: get_model(name, strict)\nloads consistent (data, model) pair + consistency guard", fillcolor="#e8f4f8"];
+
+    Eval [label="ONE evaluation code path for both models\nP/R/MAP@15 + QA suites + head-to-head", fillcolor="#fff3cd"];
+
+    Result [label="Journal table + tracker\n(dated, same-snapshot comparisons only)", fillcolor="#d1ecf1"];
+
+    GCS -> Prep -> DCK;
+    DCK -> ALS;
+    DCK -> AP;
+    GCS -> AP [label="sims (pinned day)"];
+    ALS -> ACK -> Serve;
+    AP -> PCK -> Serve;
+    Serve -> Eval -> Result;
+}

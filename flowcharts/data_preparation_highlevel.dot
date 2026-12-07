@@ -1,0 +1,19 @@
+digraph DataPrepHighLevel {
+    rankdir=TB;
+    node [shape=box, style=filled, fontname="Arial", fontsize=12];
+    edge [fontname="Arial", fontsize=10];
+
+    Inputs [label="GCS raw data (daily day= partitions)\nwatch history + click history + item catalog", fillcolor="#e8f4f8"];
+
+    Prep [label="Feature prep\nunion playtime + clicks -> train (90d) / test (30d)\nconfidence score from playtime rank (0.2 - 4.0)", fillcolor="#fff3cd"];
+
+    Index [label="Index + ground truth\nkeep users with >= 3 distinct items (threshold)\nwhale cap 40 items/user\ndeterministic sorted user/item indices\nground truth = test-window items per user", fillcolor="#fff3cd"];
+
+    Outputs [label="indexed_train (model input)\nground_data (test labels)\nuser/item lookups + metadata + popularity", fillcolor="#d1ecf1"];
+
+    Ckpt [label="default_checkpoint (GCS)\nrebuilding this INVALIDATES model checkpoints", fillcolor="#d4edda"];
+
+    Downstream [label="feeds -> ALS   .   Apriori   .   Evaluator", fillcolor="#e8f4f8", shape=doubleoctagon];
+
+    Inputs -> Prep -> Index -> Outputs -> Ckpt -> Downstream;
+}

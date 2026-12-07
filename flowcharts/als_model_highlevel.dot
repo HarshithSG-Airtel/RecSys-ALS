@@ -1,0 +1,21 @@
+digraph ALSHighLevel {
+    rankdir=TB;
+    node [shape=box, style=filled, fontname="Arial", fontsize=12];
+    edge [fontname="Arial", fontsize=10];
+
+    In [label="indexed_train from default_checkpoint\n(userIndex, itemIndex, confidence)", fillcolor="#e8f4f8"];
+
+    Train [label="Train ALS (implicit)\nrank 50  .  alpha 10  .  reg 0.05  .  15 iters", fillcolor="#fff3cd"];
+
+    Raw [label="RAW: top-100 by predicted rating per user\n(includes watched items)", fillcolor="#d1ecf1"];
+
+    Filter [label="Novelty filter\ndrop items the user already watched", fillcolor="#fff3cd"];
+
+    Rerank [label="Re-rank\npopularity penalty -> genre boost (0.15 x history overlap)", fillcolor="#fff3cd"];
+
+    Novel [label="NOVEL: top-15 per user", fillcolor="#d1ecf1", shape=folder];
+
+    Ckpt [label="als_checkpoint (GCS)\nals_model + als_raw_recs + als_novel", fillcolor="#d4edda"];
+
+    In -> Train -> Raw -> Filter -> Rerank -> Novel -> Ckpt;
+}

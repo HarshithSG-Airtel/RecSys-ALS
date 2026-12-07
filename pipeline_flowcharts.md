@@ -8,11 +8,26 @@
 
 ---
 
+## 0. High-Level Views (start here)
+
+Simplified, stage-level pictures — one box per stage, no DataFrame plumbing.
+For the detailed per-step versions, read on below.
+
+![End-to-End System](./flowcharts/system_highlevel.svg)
+
+| Pipeline | High-level diagram | Detailed diagram |
+|---|---|---|
+| Data preparation | ![Data Prep (high-level)](./flowcharts/data_preparation_highlevel.svg) | §1 below |
+| ALS | ![ALS (high-level)](./flowcharts/als_model_highlevel.svg) | §2 below |
+| Apriori | ![Apriori (high-level)](./flowcharts/apriori_model_highlevel.svg) | §3 below |
+
+---
+
 ## 1. Data Preparation Pipeline (`DataPreparation`)
 
 This is the **central hub** -- every other class depends on `DataPreparation`. Raw data flows in from GCS, gets transformed through 3 stages, and exits as indexed matrices ready for modeling.
 
-![Data Preparation Pipeline](./data_preparation.svg)
+![Data Preparation Pipeline](./flowcharts/data_preparation.svg)
 
 ### Data Attributes Dictionary
 
@@ -39,7 +54,7 @@ This is the **central hub** -- every other class depends on `DataPreparation`. R
 
 This pipeline takes `indexed_train` from `DataPreparation`, trains an ALS model, and produces two recommendation streams: raw (unfiltered) and novel (filtered + penalized + reranked).
 
-![ALS Pipeline](./als_model.svg)
+![ALS Pipeline](./flowcharts/als_model.svg)
 
 ### Key Data Shapes
 
@@ -71,7 +86,7 @@ predicted_items[] + genre_scores[]
 
 This pipeline loads a pre-computed item-item similarity matrix and generates recommendations by cross-referencing each user's watch history with similar items.
 
-![Apriori Pipeline](./apriori_model.svg)
+![Apriori Pipeline](./flowcharts/apriori_model.svg)
 
 ### Key Data Shapes
 
@@ -94,7 +109,7 @@ This pipeline loads a pre-computed item-item similarity matrix and generates rec
 
 This is the model-agnostic evaluation suite. It consumes recommendation DataFrames from any model and benchmarks them using `data_prep`'s ground truth.
 
-![Recommendation Evaluator](./recommendation_evaluator.svg)
+![Recommendation Evaluator](./flowcharts/recommendation_evaluator.svg)
 
 ### Evaluator Method Quick Reference
 
@@ -113,7 +128,7 @@ This is the model-agnostic evaluation suite. It consumes recommendation DataFram
 
 How all pieces connect together:
 
-![System Architecture](./system_architecture.svg)
+![System Architecture](./flowcharts/system_architecture.svg)
 
 ---
 
